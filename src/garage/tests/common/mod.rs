@@ -24,6 +24,7 @@ pub struct Context {
 	pub custom_request: CustomRequester,
 	#[cfg(feature = "k2v")]
 	pub k2v: K2VContext,
+	pub reqwest: reqwest::Client,
 }
 
 #[derive(Clone)]
@@ -39,6 +40,7 @@ impl Context {
 		let custom_request = CustomRequester::new_s3(garage, &key);
 		#[cfg(feature = "k2v")]
 		let k2v_request = CustomRequester::new_k2v(garage, &key);
+		let reqwest = reqwest::Client::new();
 
 		Context {
 			garage,
@@ -49,6 +51,7 @@ impl Context {
 			k2v: K2VContext {
 				request: k2v_request,
 			},
+			reqwest,
 		}
 	}
 

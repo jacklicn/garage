@@ -1480,6 +1480,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry-prometheus",
  "parse_duration",
+ "reqwest",
  "serde_json",
  "sha1",
  "sha2",
