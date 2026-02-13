@@ -10,11 +10,13 @@ use serde::Serialize;
 use garage_net::bytes_buf::BytesBuf;
 use garage_net::stream::read_stream_to_end;
 use garage_rpc::rpc_helper::OrderTag;
+use garage_table::crdt;
 use garage_table::*;
 use garage_util::data::*;
 use garage_util::error::Error as GarageError;
 use garage_util::time::*;
 
+use garage_model::bucket_table::BucketVersioning;
 use garage_model::s3::block_ref_table::*;
 use garage_model::s3::mpu_table::*;
 use garage_model::s3::object_table::*;
@@ -206,13 +208,22 @@ pub async fn handle_copy(
 	};
 	let xml = s3_xml::to_xml_with_header(&result)?;
 
+	// Return "null" for null versions, hex UUID otherwise
+	let dest_version_id = if res.is_null {
+		"null".to_string()
+	} else {
+		hex::encode(res.version_uuid)
+	};
+	let source_version_id = if source_version.is_null {
+		"null".to_string()
+	} else {
+		hex::encode(source_version.uuid)
+	};
+
 	let mut resp = Response::builder()
 		.header("Content-Type", "application/xml")
-		.header("x-amz-version-id", hex::encode(res.version_uuid))
-		.header(
-			"x-amz-copy-source-version-id",
-			hex::encode(source_version.uuid),
-		);
+		.header("x-amz-version-id", dest_version_id)
+		.header("x-amz-copy-source-version-id", source_version_id);
 	dest_encryption.add_response_headers(&mut resp);
 	Ok(resp.body(string_body(xml))?)
 }
@@ -234,8 +245,13 @@ async fn handle_copy_metaonly(
 	let ReqCtx {
 		garage,
 		bucket_id: dest_bucket_id,
+		bucket_params,
 		..
 	} = ctx;
+
+	// Determine if this version is a "null version"
+	let versioning = bucket_params.versioning.get();
+	let is_null = *versioning != BucketVersioning::Enabled;
 
 	// Generate parameters for copied object
 	let new_timestamp = now_msec();
@@ -250,6 +266,7 @@ async fn handle_copy_metaonly(
 		version_uuid: dest_info.uuid,
 		version_timestamp: new_timestamp,
 		etag: new_meta.etag.clone(),
+		is_null,
 	};
 
 	// Save object copy
@@ -265,6 +282,9 @@ async fn handle_copy_metaonly(
 					new_meta,
 					bytes.clone(),
 				)),
+				retention: crdt::Lww::new(None),
+				legal_hold: crdt::Lww::new(None),
+				is_null,
 			};
 			let dest_object = Object::new(
 				dest_bucket_id,
@@ -293,6 +313,9 @@ async fn handle_copy_metaonly(
 					checksum_algorithm: None,
 					multipart: false,
 				},
+				retention: crdt::Lww::new(None),
+				legal_hold: crdt::Lww::new(None),
+				is_null,
 			};
 			let tmp_dest_object = Object::new(
 				dest_bucket_id,
@@ -349,6 +372,9 @@ async fn handle_copy_metaonly(
 					new_meta,
 					*first_block_hash,
 				)),
+				retention: crdt::Lww::new(None),
+				legal_hold: crdt::Lww::new(None),
+				is_null,
 			};
 			let dest_object = Object::new(
 				dest_bucket_id,
@@ -727,12 +753,16 @@ pub async fn handle_upload_part_copy(
 		last_modified: s3_xml::Value(msec_to_rfc3339(source_object_version.timestamp)),
 	})?;
 
+	// Return "null" for null versions
+	let source_version_id = if source_object_version.is_null {
+		"null".to_string()
+	} else {
+		hex::encode(source_object_version.uuid)
+	};
+
 	let mut resp = Response::builder()
 		.header("Content-Type", "application/xml")
-		.header(
-			"x-amz-copy-source-version-id",
-			hex::encode(source_object_version.uuid),
-		);
+		.header("x-amz-copy-source-version-id", source_version_id);
 	dest_encryption.add_response_headers(&mut resp);
 	Ok(resp.body(string_body(resp_xml))?)
 }

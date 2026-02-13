@@ -15,6 +15,7 @@ use garage_table::*;
 use garage_util::data::*;
 use garage_util::error::OkOrMessage;
 
+use garage_model::bucket_table::BucketVersioning;
 use garage_model::garage::Garage;
 use garage_model::s3::block_ref_table::*;
 use garage_model::s3::mpu_table::*;
@@ -41,8 +42,13 @@ pub async fn handle_create_multipart_upload(
 		garage,
 		bucket_id,
 		bucket_name,
+		bucket_params,
 		..
 	} = &ctx;
+
+	// Determine if this version is a "null version"
+	let versioning = bucket_params.versioning.get();
+	let is_null = *versioning != BucketVersioning::Enabled;
 	let existing_object = garage.object_table.get(bucket_id, key).await?;
 
 	let upload_id = gen_uuid();
@@ -81,6 +87,9 @@ pub async fn handle_create_multipart_upload(
 			encryption: object_encryption,
 			checksum_algorithm,
 		},
+		retention: crdt::Lww::new(None),
+		legal_hold: crdt::Lww::new(None),
+		is_null,
 	};
 	let object = Object::new(*bucket_id, key.to_string(), vec![object_version]);
 	garage.object_table.insert(&object).await?;

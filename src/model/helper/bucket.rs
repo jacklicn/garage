@@ -4,6 +4,7 @@ use garage_util::data::*;
 use garage_util::error::{Error as GarageError, OkOrMessage};
 use garage_util::time::*;
 
+use garage_table::crdt;
 use garage_table::util::*;
 
 use crate::bucket_table::*;
@@ -212,7 +213,7 @@ impl<'a> BucketHelper<'a> {
 			.get_range(
 				&bucket_id,
 				None,
-				Some(ObjectFilter::IsData),
+				Some(ObjectFilter::HasAnyCompleteVersion),
 				10,
 				EnumerationOrder::Forward,
 			)
@@ -292,6 +293,9 @@ impl<'a> BucketHelper<'a> {
 							state: ObjectVersionState::Aborted,
 							uuid: v.uuid,
 							timestamp: v.timestamp,
+							retention: crdt::Lww::new(None),
+							legal_hold: crdt::Lww::new(None),
+							is_null: v.is_null,
 						})
 						.collect::<Vec<_>>();
 					if !aborted_versions.is_empty() {

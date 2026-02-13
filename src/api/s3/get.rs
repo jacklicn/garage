@@ -58,9 +58,17 @@ fn object_headers(
 	let date = UNIX_EPOCH + Duration::from_millis(version.timestamp);
 	let date_str = httpdate::fmt_http_date(date);
 
+	// Return "null" for null versions, hex UUID otherwise
+	let version_id = if version.is_null {
+		"null".to_string()
+	} else {
+		hex::encode(version.uuid)
+	};
+
 	let mut resp = Response::builder()
 		.header(LAST_MODIFIED, date_str)
-		.header(ACCEPT_RANGES, "bytes".to_string());
+		.header(ACCEPT_RANGES, "bytes".to_string())
+		.header("x-amz-version-id", version_id);
 
 	if !version_meta.etag.is_empty() {
 		resp = resp.header(ETAG, format!("\"{}\"", version_meta.etag));
@@ -87,6 +95,21 @@ fn object_headers(
 	}
 
 	encryption.add_response_headers(&mut resp);
+
+	// Add object lock headers (per-version)
+	if let Some(retention) = version.retention.get() {
+		let mode = match retention.mode {
+			ObjectRetentionMode::Governance => "GOVERNANCE",
+			ObjectRetentionMode::Compliance => "COMPLIANCE",
+		};
+		resp = resp.header("x-amz-object-lock-mode", mode).header(
+			"x-amz-object-lock-retain-until-date",
+			garage_util::time::msec_to_rfc3339(retention.retain_until),
+		);
+	}
+	if let Some(true) = version.legal_hold.get() {
+		resp = resp.header("x-amz-object-lock-legal-hold", "ON");
+	}
 
 	resp
 }
@@ -168,8 +191,9 @@ pub async fn handle_head(
 	req: &Request<()>,
 	key: &str,
 	part_number: Option<u64>,
+	version_id: Option<String>,
 ) -> Result<Response<ResBody>, Error> {
-	handle_head_without_ctx(ctx.garage, req, ctx.bucket_id, key, part_number).await
+	handle_head_without_ctx(ctx.garage, req, ctx.bucket_id, key, part_number, version_id).await
 }
 
 /// Handle HEAD request for website
@@ -179,6 +203,7 @@ pub async fn handle_head_without_ctx(
 	bucket_id: Uuid,
 	key: &str,
 	part_number: Option<u64>,
+	version_id: Option<String>,
 ) -> Result<Response<ResBody>, Error> {
 	let object = garage
 		.object_table
@@ -186,22 +211,27 @@ pub async fn handle_head_without_ctx(
 		.await?
 		.ok_or(Error::NoSuchKey)?;
 
-	let object_version = object
-		.versions()
-		.iter()
-		.rev()
-		.find(|v| v.is_data())
-		.ok_or(Error::NoSuchKey)?;
+	let (object_version, version_specified) = find_version_by_id(&object, version_id.as_deref())?;
 
 	let version_data = match &object_version.state {
 		ObjectVersionState::Complete(c) => c,
-		_ => unreachable!(),
+		_ => return Err(Error::NoSuchKey),
 	};
 
 	let version_meta = match version_data {
+		ObjectVersionData::DeleteMarker => {
+			if version_specified {
+				// For version-specific requests, return 405 for delete markers per S3 spec
+				return Err(Error::bad_request(
+					"The specified version is a delete marker",
+				));
+			} else {
+				// For non-versioned requests, return 404 when delete marker is current
+				return Err(Error::NoSuchKey);
+			}
+		}
 		ObjectVersionData::Inline(meta, _) => meta,
 		ObjectVersionData::FirstBlock(meta, _) => meta,
-		_ => unreachable!(),
 	};
 
 	let (encryption, headers) = EncryptionParams::check_decrypt(
@@ -277,7 +307,7 @@ pub async fn handle_head_without_ctx(
 			_ => unreachable!(),
 		}
 	} else {
-		Ok(object_headers(
+		let resp = object_headers(
 			object_version,
 			version_meta,
 			&headers,
@@ -285,8 +315,8 @@ pub async fn handle_head_without_ctx(
 			checksum_mode,
 		)
 		.header(CONTENT_LENGTH, format!("{}", version_meta.size))
-		.status(StatusCode::OK)
-		.body(empty_body())?)
+		.status(StatusCode::OK);
+		Ok(resp.body(empty_body())?)
 	}
 }
 
@@ -297,8 +327,18 @@ pub async fn handle_get(
 	key: &str,
 	part_number: Option<u64>,
 	overrides: GetObjectOverrides,
+	version_id: Option<String>,
 ) -> Result<Response<ResBody>, Error> {
-	handle_get_without_ctx(ctx.garage, req, ctx.bucket_id, key, part_number, overrides).await
+	handle_get_without_ctx(
+		ctx.garage,
+		req,
+		ctx.bucket_id,
+		key,
+		part_number,
+		overrides,
+		version_id,
+	)
+	.await
 }
 
 /// Handle GET request
@@ -309,6 +349,7 @@ pub async fn handle_get_without_ctx(
 	key: &str,
 	part_number: Option<u64>,
 	overrides: GetObjectOverrides,
+	version_id: Option<String>,
 ) -> Result<Response<ResBody>, Error> {
 	let object = garage
 		.object_table
@@ -316,19 +357,24 @@ pub async fn handle_get_without_ctx(
 		.await?
 		.ok_or(Error::NoSuchKey)?;
 
-	let last_v = object
-		.versions()
-		.iter()
-		.rev()
-		.find(|v| v.is_complete())
-		.ok_or(Error::NoSuchKey)?;
+	let (last_v, version_specified) = find_version_by_id(&object, version_id.as_deref())?;
 
 	let last_v_data = match &last_v.state {
 		ObjectVersionState::Complete(x) => x,
-		_ => unreachable!(),
+		_ => return Err(Error::NoSuchKey),
 	};
 	let last_v_meta = match last_v_data {
-		ObjectVersionData::DeleteMarker => return Err(Error::NoSuchKey),
+		ObjectVersionData::DeleteMarker => {
+			if version_specified {
+				// For version-specific requests, return 405 for delete markers per S3 spec
+				return Err(Error::bad_request(
+					"The specified version is a delete marker",
+				));
+			} else {
+				// For non-versioned requests, return 404 when delete marker is current
+				return Err(Error::NoSuchKey);
+			}
+		}
 		ObjectVersionData::Inline(meta, _) => meta,
 		ObjectVersionData::FirstBlock(meta, _) => meta,
 	};
@@ -916,5 +962,52 @@ impl PreconditionHeaders {
 			Some(_) => Err(Error::PreconditionFailed),
 			None => Ok(()),
 		}
+	}
+}
+
+/// Decode a version ID from its hex-encoded UUID string
+pub(crate) fn decode_version_id(version_id: &str) -> Result<Uuid, Error> {
+	let bytes = hex::decode(version_id).map_err(|_| Error::bad_request("Invalid version ID"))?;
+	if bytes.len() != 32 {
+		return Err(Error::bad_request("Invalid version ID length"));
+	}
+	let mut arr = [0u8; 32];
+	arr.copy_from_slice(&bytes);
+	Ok(Uuid::from(arr))
+}
+
+/// Find a version by version ID string, handling "null" specially.
+/// Returns the version and whether a specific version was requested.
+pub(crate) fn find_version_by_id<'a>(
+	object: &'a Object,
+	version_id: Option<&str>,
+) -> Result<(&'a ObjectVersion, bool), Error> {
+	if let Some(vid) = version_id {
+		if vid == "null" {
+			// Find the null version (most recent complete null version)
+			let v = object
+				.versions()
+				.iter()
+				.rev()
+				.find(|v| v.is_null && v.is_complete())
+				.ok_or(Error::NoSuchKey)?;
+			Ok((v, true))
+		} else {
+			let uuid = decode_version_id(vid)?;
+			let v = object
+				.versions()
+				.iter()
+				.find(|v| v.uuid == uuid)
+				.ok_or(Error::NoSuchKey)?;
+			Ok((v, true))
+		}
+	} else {
+		let v = object
+			.versions()
+			.iter()
+			.rev()
+			.find(|v| v.is_complete())
+			.ok_or(Error::NoSuchKey)?;
+		Ok((v, false))
 	}
 }

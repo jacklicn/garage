@@ -1,7 +1,9 @@
 use crate::common;
 use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::primitives::{ByteStream, DateTime};
-use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+use aws_sdk_s3::types::{
+	BucketVersioningStatus, Delete, ObjectIdentifier, VersioningConfiguration,
+};
 
 const STD_KEY: &str = "hello world";
 const CTRL_KEY: &str = "\x00\x01\x02\x00";
@@ -562,4 +564,261 @@ async fn test_deleteobject() {
 		.send()
 		.await
 		.unwrap();
+}
+
+/// Test that deleting an object without specifying a version ID on a versioned bucket
+/// creates a delete marker, causing `HeadObject` to return 404 even though old versions exist.
+#[tokio::test]
+async fn test_deleteobject_versioned() {
+	let ctx = common::context();
+	let bucket = ctx.create_bucket("deleteobject-versioned");
+
+	// Enable versioning on the bucket
+	ctx.client
+		.put_bucket_versioning()
+		.bucket(&bucket)
+		.versioning_configuration(
+			VersioningConfiguration::builder()
+				.status(BucketVersioningStatus::Enabled)
+				.build(),
+		)
+		.send()
+		.await
+		.unwrap();
+
+	// Verify versioning is enabled
+	let versioning = ctx
+		.client
+		.get_bucket_versioning()
+		.bucket(&bucket)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(
+		versioning.status,
+		Some(BucketVersioningStatus::Enabled),
+		"Bucket versioning should be enabled"
+	);
+
+	// Put an object - this creates version 1
+	let put_result = ctx
+		.client
+		.put_object()
+		.bucket(&bucket)
+		.key("test-key")
+		.body(ByteStream::from_static(b"version 1 data"))
+		.send()
+		.await
+		.unwrap();
+	let version1_id = put_result.version_id.expect("Should return version ID");
+
+	// Put another version - this creates version 2
+	let put_result2 = ctx
+		.client
+		.put_object()
+		.bucket(&bucket)
+		.key("test-key")
+		.body(ByteStream::from_static(b"version 2 data"))
+		.send()
+		.await
+		.unwrap();
+	let version2_id = put_result2.version_id.expect("Should return version ID");
+
+	// Verify HeadObject works before deletion
+	let head_before = ctx
+		.client
+		.head_object()
+		.bucket(&bucket)
+		.key("test-key")
+		.send()
+		.await;
+	assert!(
+		head_before.is_ok(),
+		"HeadObject should succeed before deletion"
+	);
+
+	// Delete the object WITHOUT specifying a version ID
+	// This should create a delete marker, not actually delete the versions
+	let delete_result = ctx
+		.client
+		.delete_object()
+		.bucket(&bucket)
+		.key("test-key")
+		.send()
+		.await
+		.unwrap();
+
+	// The delete should return a delete marker indicator and version ID
+	assert!(
+		delete_result.delete_marker.unwrap_or(false),
+		"Delete without version ID should create a delete marker"
+	);
+	let delete_marker_id = delete_result
+		.version_id
+		.expect("Delete marker should have a version ID");
+
+	// HeadObject without version ID should now return 404
+	let head_after = ctx
+		.client
+		.head_object()
+		.bucket(&bucket)
+		.key("test-key")
+		.send()
+		.await;
+	assert!(
+		head_after.is_err(),
+		"HeadObject should return 404 after delete marker is created"
+	);
+
+	// GetObject without version ID should also return 404
+	let get_after = ctx
+		.client
+		.get_object()
+		.bucket(&bucket)
+		.key("test-key")
+		.send()
+		.await;
+	assert!(
+		get_after.is_err(),
+		"GetObject should return 404 after delete marker is created"
+	);
+
+	// But the old versions should still be accessible by version ID
+	let get_v1 = ctx
+		.client
+		.get_object()
+		.bucket(&bucket)
+		.key("test-key")
+		.version_id(&version1_id)
+		.send()
+		.await
+		.unwrap();
+	assert_bytes_eq!(get_v1.body, b"version 1 data");
+
+	let get_v2 = ctx
+		.client
+		.get_object()
+		.bucket(&bucket)
+		.key("test-key")
+		.version_id(&version2_id)
+		.send()
+		.await
+		.unwrap();
+	assert_bytes_eq!(get_v2.body, b"version 2 data");
+
+	// HeadObject with version ID should also work
+	let head_v1 = ctx
+		.client
+		.head_object()
+		.bucket(&bucket)
+		.key("test-key")
+		.version_id(&version1_id)
+		.send()
+		.await;
+	assert!(head_v1.is_ok(), "HeadObject with version ID should succeed");
+
+	// List object versions should show all versions including the delete marker
+	let list_versions = ctx
+		.client
+		.list_object_versions()
+		.bucket(&bucket)
+		.prefix("test-key")
+		.send()
+		.await
+		.unwrap();
+
+	// Should have 2 actual versions
+	let versions = list_versions.versions();
+	assert_eq!(versions.len(), 2, "Should have 2 object versions");
+
+	// Should have 1 delete marker
+	let delete_markers = list_versions.delete_markers();
+	assert_eq!(delete_markers.len(), 1, "Should have 1 delete marker");
+	assert_eq!(
+		delete_markers[0].version_id().unwrap(),
+		&delete_marker_id,
+		"Delete marker version ID should match"
+	);
+
+	// Now delete a specific version (version 1)
+	ctx.client
+		.delete_object()
+		.bucket(&bucket)
+		.key("test-key")
+		.version_id(&version1_id)
+		.send()
+		.await
+		.unwrap();
+
+	// Version 1 should no longer be accessible
+	let get_v1_after = ctx
+		.client
+		.get_object()
+		.bucket(&bucket)
+		.key("test-key")
+		.version_id(&version1_id)
+		.send()
+		.await;
+	assert!(
+		get_v1_after.is_err(),
+		"Version 1 should be gone after explicit deletion"
+	);
+
+	// Version 2 should still exist
+	let get_v2_still = ctx
+		.client
+		.get_object()
+		.bucket(&bucket)
+		.key("test-key")
+		.version_id(&version2_id)
+		.send()
+		.await;
+	assert!(get_v2_still.is_ok(), "Version 2 should still exist");
+
+	// HeadObject without version ID should still return 404 (delete marker still exists)
+	let head_still_404 = ctx
+		.client
+		.head_object()
+		.bucket(&bucket)
+		.key("test-key")
+		.send()
+		.await;
+	assert!(
+		head_still_404.is_err(),
+		"HeadObject should still return 404 (delete marker exists)"
+	);
+
+	// Delete the delete marker to "undelete" the object
+	ctx.client
+		.delete_object()
+		.bucket(&bucket)
+		.key("test-key")
+		.version_id(&delete_marker_id)
+		.send()
+		.await
+		.unwrap();
+
+	// Now HeadObject should work again (version 2 is now the current version)
+	let head_restored = ctx
+		.client
+		.head_object()
+		.bucket(&bucket)
+		.key("test-key")
+		.send()
+		.await;
+	assert!(
+		head_restored.is_ok(),
+		"HeadObject should succeed after delete marker is removed"
+	);
+
+	// GetObject should return version 2's data
+	let get_restored = ctx
+		.client
+		.get_object()
+		.bucket(&bucket)
+		.key("test-key")
+		.send()
+		.await
+		.unwrap();
+	assert_bytes_eq!(get_restored.body, b"version 2 data");
 }

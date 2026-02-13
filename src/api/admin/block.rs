@@ -4,6 +4,7 @@ use garage_util::data::*;
 use garage_util::error::Error as GarageError;
 use garage_util::time::now_msec;
 
+use garage_table::crdt;
 use garage_table::EmptyKey;
 
 use garage_model::garage::Garage;
@@ -272,6 +273,10 @@ async fn handle_block_purge_version_backlink(
 						uuid: del_uuid,
 						timestamp: ov.timestamp + 1,
 						state: ObjectVersionState::Complete(ObjectVersionData::DeleteMarker),
+						retention: crdt::Lww::new(None),
+						legal_hold: crdt::Lww::new(None),
+						// Admin delete creates a null delete marker
+						is_null: true,
 					}],
 				);
 				garage.object_table.insert(&deleted_object).await?;

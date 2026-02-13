@@ -11,6 +11,7 @@ use garage_util::error::Error;
 use garage_util::persister::PersisterShared;
 use garage_util::time::*;
 
+use garage_table::crdt;
 use garage_table::EmptyKey;
 
 use crate::bucket_table::*;
@@ -292,6 +293,10 @@ async fn process_object(
 		}
 
 		if let Some(expire) = &rule.expiration {
+			// Skip objects with any locked versions
+			if object.is_any_version_locked() {
+				continue;
+			}
 			if let Some(current_version) = object.versions().iter().rev().find(|v| v.is_data()) {
 				let version_date = next_date(current_version.timestamp);
 
@@ -317,6 +322,7 @@ async fn process_object(
 
 				if size_match && date_match {
 					// Delete expired version
+					// Lifecycle creates a null delete marker to supersede the current version
 					let deleted_object = Object::new(
 						object.bucket_id,
 						object.key.clone(),
@@ -324,6 +330,9 @@ async fn process_object(
 							uuid: gen_uuid(),
 							timestamp: std::cmp::max(now_msec(), current_version.timestamp + 1),
 							state: ObjectVersionState::Complete(ObjectVersionData::DeleteMarker),
+							retention: crdt::Lww::new(None),
+							legal_hold: crdt::Lww::new(None),
+							is_null: true,
 						}],
 					);
 					info!(
@@ -346,8 +355,12 @@ async fn process_object(
 						&& matches!(&v.state, ObjectVersionState::Uploading { .. })
 					{
 						Some(ObjectVersion {
+							uuid: v.uuid,
+							timestamp: v.timestamp,
 							state: ObjectVersionState::Aborted,
-							..*v
+							retention: crdt::Lww::new(None),
+							legal_hold: crdt::Lww::new(None),
+							is_null: v.is_null,
 						})
 					} else {
 						None
@@ -392,7 +405,7 @@ fn check_size_filter(version_data: &ObjectVersionData, filter: &LifecycleFilter)
 	true
 }
 
-fn midnight_ts(date: NaiveDate, use_local_tz: bool) -> u64 {
+pub fn midnight_ts(date: NaiveDate, use_local_tz: bool) -> u64 {
 	let midnight = date.and_hms_opt(0, 0, 0).expect("midnight does not exist");
 	if use_local_tz {
 		return midnight
@@ -412,7 +425,7 @@ fn next_date(ts: u64) -> NaiveDate {
 		.expect("no next day")
 }
 
-fn today(use_local_tz: bool) -> NaiveDate {
+pub fn today(use_local_tz: bool) -> NaiveDate {
 	if use_local_tz {
 		return Local::now().naive_local().date();
 	}

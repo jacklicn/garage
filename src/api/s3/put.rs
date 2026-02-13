@@ -18,12 +18,14 @@ use opentelemetry::{
 
 use garage_net::bytes_buf::BytesBuf;
 use garage_rpc::rpc_helper::OrderTag;
+use garage_table::crdt;
 use garage_table::*;
 use garage_util::data::*;
 use garage_util::error::Error as GarageError;
 use garage_util::time::*;
 
 use garage_block::manager::INLINE_THRESHOLD;
+use garage_model::bucket_table::BucketVersioning;
 use garage_model::garage::Garage;
 use garage_model::index_counter::CountedItem;
 use garage_model::s3::block_ref_table::*;
@@ -44,6 +46,8 @@ pub(crate) struct SaveStreamResult {
 	pub(crate) version_timestamp: u64,
 	/// Etag WITHOUT THE QUOTES (just the hex value)
 	pub(crate) etag: String,
+	/// Whether this version is a null version (created when versioning is Unversioned/Suspended)
+	pub(crate) is_null: bool,
 }
 
 pub(crate) enum ChecksumMode {
@@ -123,8 +127,15 @@ pub async fn handle_put(
 	)
 	.await?;
 
+	// Return "null" for null versions, hex UUID otherwise
+	let version_id = if res.is_null {
+		"null".to_string()
+	} else {
+		hex::encode(res.version_uuid)
+	};
+
 	let mut resp = Response::builder()
-		.header("x-amz-version-id", hex::encode(res.version_uuid))
+		.header("x-amz-version-id", version_id)
 		.header("ETag", format!("\"{}\"", res.etag));
 	encryption.add_response_headers(&mut resp);
 	let resp = add_checksum_response_headers(&expected_checksums.extra, resp);
@@ -141,8 +152,17 @@ pub(crate) async fn save_stream<S: Stream<Item = Result<Bytes, Error>> + Unpin>(
 	checksum_mode: ChecksumMode,
 ) -> Result<SaveStreamResult, Error> {
 	let ReqCtx {
-		garage, bucket_id, ..
+		garage,
+		bucket_id,
+		bucket_params,
+		..
 	} = ctx;
+
+	// Determine if this version is a "null version" (created when versioning
+	// is Unversioned or Suspended). Null versions have versionId="null" in
+	// S3 API responses and only one null version per key can exist.
+	let versioning = bucket_params.versioning.get();
+	let is_null = *versioning != BucketVersioning::Enabled;
 
 	let mut chunker = StreamChunker::new(body, garage.config.block_size);
 	let (first_block_opt, existing_object) = try_join!(
@@ -211,6 +231,9 @@ pub(crate) async fn save_stream<S: Stream<Item = Result<Bytes, Error>> + Unpin>(
 				},
 				inline_data,
 			)),
+			retention: crdt::Lww::new(None),
+			legal_hold: crdt::Lww::new(None),
+			is_null,
 		};
 
 		let object = Object::new(*bucket_id, key.into(), vec![object_version]);
@@ -220,6 +243,7 @@ pub(crate) async fn save_stream<S: Stream<Item = Result<Bytes, Error>> + Unpin>(
 			version_uuid,
 			version_timestamp,
 			etag,
+			is_null,
 		});
 	}
 
@@ -244,6 +268,9 @@ pub(crate) async fn save_stream<S: Stream<Item = Result<Bytes, Error>> + Unpin>(
 			checksum_algorithm: None, // don't care; overwritten later
 			multipart: false,
 		},
+		retention: crdt::Lww::new(None),
+		legal_hold: crdt::Lww::new(None),
+		is_null,
 	};
 	let object = Object::new(*bucket_id, key.into(), vec![object_version.clone()]);
 	garage.object_table.insert(&object).await?;
@@ -320,6 +347,7 @@ pub(crate) async fn save_stream<S: Stream<Item = Result<Bytes, Error>> + Unpin>(
 		version_uuid,
 		version_timestamp,
 		etag,
+		is_null,
 	})
 }
 
@@ -651,6 +679,10 @@ impl Drop for InterruptedCleanup {
 					uuid: info.version_uuid,
 					timestamp: info.version_timestamp,
 					state: ObjectVersionState::Aborted,
+					retention: crdt::Lww::new(None),
+					legal_hold: crdt::Lww::new(None),
+					// Aborted versions don't need is_null tracking
+					is_null: false,
 				};
 				let object = Object::new(info.bucket_id, info.key, vec![object_version]);
 				if let Err(e) = info.garage.object_table.insert(&object).await {

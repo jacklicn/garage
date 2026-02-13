@@ -184,6 +184,13 @@ pub struct S3ApiConfig {
 	/// Suffix to remove from domain name to find bucket. If None,
 	/// vhost-style S3 request are disabled
 	pub root_domain: Option<String>,
+	/// Enable unsafe object locking primitives (disabled by default).
+	/// Object locking in Garage is inherently prone to race conditions
+	/// due to its CRDT architecture - nodes cannot coordinate to accept
+	/// or reject updates atomically. Enable this only if you understand
+	/// the limitations and accept potential consistency issues.
+	#[serde(default)]
+	pub unsafe_locking: bool,
 }
 
 /// Configuration for K2V api

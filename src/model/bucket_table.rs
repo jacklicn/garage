@@ -129,6 +129,37 @@ mod v2 {
 
 	pub use v08::{BucketQuotas, CorsRule, LifecycleExpiration, LifecycleFilter, LifecycleRule};
 
+	/// Versioning state for a bucket
+	#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Debug, Serialize, Deserialize, Default)]
+	pub enum BucketVersioning {
+		#[default]
+		Unversioned,
+		Enabled,
+		Suspended,
+	}
+
+	/// Object Lock configuration for a bucket
+	#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Debug, Serialize, Deserialize)]
+	pub struct ObjectLockConfiguration {
+		pub enabled: bool,
+		pub default_retention: Option<ObjectLockRetention>,
+	}
+
+	/// Default retention configuration for Object Lock
+	#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Debug, Serialize, Deserialize)]
+	pub struct ObjectLockRetention {
+		pub mode: ObjectLockRetentionMode,
+		pub days: Option<u64>,
+		pub years: Option<u64>,
+	}
+
+	/// Object Lock retention mode
+	#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Debug, Serialize, Deserialize)]
+	pub enum ObjectLockRetentionMode {
+		Governance,
+		Compliance,
+	}
+
 	#[derive(PartialEq, Eq, Clone, Debug, Serialize, Deserialize)]
 	pub struct Bucket {
 		/// ID of the bucket
@@ -165,6 +196,12 @@ mod v2 {
 		pub lifecycle_config: crdt::Lww<Option<Vec<LifecycleRule>>>,
 		/// Bucket quotas
 		pub quotas: crdt::Lww<BucketQuotas>,
+		/// Bucket versioning state
+		#[serde(default)]
+		pub versioning: crdt::Lww<BucketVersioning>,
+		/// Object Lock configuration
+		#[serde(default)]
+		pub object_lock_config: crdt::Lww<Option<ObjectLockConfiguration>>,
 	}
 
 	#[derive(PartialEq, Eq, Clone, Debug, Serialize, Deserialize)]
@@ -228,6 +265,8 @@ mod v2 {
 					cors_config: x.cors_config,
 					lifecycle_config: x.lifecycle_config,
 					quotas: x.quotas,
+					versioning: crdt::Lww::new(BucketVersioning::default()),
+					object_lock_config: crdt::Lww::new(None),
 				}),
 			}
 		}
@@ -238,6 +277,30 @@ pub use v2::*;
 
 impl AutoCrdt for BucketQuotas {
 	const WARN_IF_DIFFERENT: bool = true;
+}
+
+impl Crdt for BucketVersioning {
+	fn merge(&mut self, other: &Self) {
+		use BucketVersioning::*;
+		// Versioning state can only move forward:
+		// - Unversioned -> Enabled or Suspended (allowed)
+		// - Enabled <-> Suspended (allowed, use LWW-like max semantics)
+		// - Enabled/Suspended -> Unversioned (NOT allowed)
+		// This prevents a concurrent write of Unversioned from reverting
+		// an Enabled or Suspended state.
+		match (&self, other) {
+			// If self is Unversioned, take whatever other has
+			(Unversioned, _) => *self = other.clone(),
+			// If self is Enabled or Suspended, only merge if other is not Unversioned
+			(_, Unversioned) => (), // ignore attempts to go back to Unversioned
+			// Between Enabled and Suspended, keep the max (Suspended > Enabled in Ord)
+			(_, _) => {
+				if other > self {
+					*self = other.clone();
+				}
+			}
+		}
+	}
 }
 
 impl BucketParams {
@@ -252,6 +315,8 @@ impl BucketParams {
 			cors_config: crdt::Lww::new(None),
 			lifecycle_config: crdt::Lww::new(None),
 			quotas: crdt::Lww::new(BucketQuotas::default()),
+			versioning: crdt::Lww::new(BucketVersioning::default()),
+			object_lock_config: crdt::Lww::new(None),
 		}
 	}
 }
@@ -268,6 +333,8 @@ impl Crdt for BucketParams {
 		self.cors_config.merge(&o.cors_config);
 		self.lifecycle_config.merge(&o.lifecycle_config);
 		self.quotas.merge(&o.quotas);
+		self.versioning.merge(&o.versioning);
+		self.object_lock_config.merge(&o.object_lock_config);
 	}
 }
 
@@ -374,5 +441,108 @@ impl TableSchema for BucketTable {
 
 	fn matches_filter(entry: &Self::E, filter: &Self::Filter) -> bool {
 		filter.apply(entry.is_deleted())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use garage_table::crdt::Crdt;
+
+	#[test]
+	fn test_versioning_crdt_forward_only() {
+		use BucketVersioning::*;
+
+		// Test: Unversioned -> Enabled
+		let mut v = Unversioned;
+		v.merge(&Enabled);
+		assert_eq!(v, Enabled);
+
+		// Test: Unversioned -> Suspended
+		let mut v = Unversioned;
+		v.merge(&Suspended);
+		assert_eq!(v, Suspended);
+
+		// Test: Enabled -> Suspended (allowed)
+		let mut v = Enabled;
+		v.merge(&Suspended);
+		assert_eq!(v, Suspended);
+
+		// Test: Suspended -> Enabled (not allowed, Suspended > Enabled in Ord)
+		let mut v = Suspended;
+		v.merge(&Enabled);
+		assert_eq!(v, Suspended);
+
+		// Test: Enabled -> Unversioned (NOT allowed - this is the key fix)
+		let mut v = Enabled;
+		v.merge(&Unversioned);
+		assert_eq!(v, Enabled, "Enabled must not revert to Unversioned");
+
+		// Test: Suspended -> Unversioned (NOT allowed)
+		let mut v = Suspended;
+		v.merge(&Unversioned);
+		assert_eq!(v, Suspended, "Suspended must not revert to Unversioned");
+	}
+
+	#[test]
+	fn test_versioning_concurrent_writes() {
+		use BucketVersioning::*;
+
+		// Simulate concurrent writes where one node enables versioning
+		// and another tries to keep it unversioned (race condition scenario)
+
+		// Node A: starts with Unversioned, receives Enabled
+		let mut node_a = Unversioned;
+		node_a.merge(&Enabled);
+
+		// Node B: starts with Unversioned, tries to stay Unversioned
+		let mut node_b = Unversioned;
+		// (no change on node_b)
+
+		// Now nodes sync - node_a merges node_b's state
+		node_a.merge(&node_b);
+		assert_eq!(
+			node_a, Enabled,
+			"Node A must stay Enabled after merging Unversioned"
+		);
+
+		// And node_b merges node_a's state
+		node_b.merge(&node_a);
+		assert_eq!(node_b, Enabled, "Node B must become Enabled after merging");
+
+		// Both nodes converge to Enabled
+		assert_eq!(node_a, node_b);
+	}
+
+	#[test]
+	fn test_versioning_lww_integration() {
+		use BucketVersioning::*;
+
+		// Test that LWW<BucketVersioning> works correctly with our custom Crdt
+
+		// Case 1: Newer timestamp wins when both are versioned states
+		let mut lww1 = crdt::Lww::raw(100, Enabled);
+		let lww2 = crdt::Lww::raw(200, Suspended);
+		lww1.merge(&lww2);
+		assert_eq!(*lww1.get(), Suspended);
+
+		// Case 2: Even with newer timestamp, Unversioned cannot revert Enabled
+		// When timestamps differ, LWW picks the newer value first,
+		// but our inner Crdt merge is only called on equal timestamps.
+		// So we need to test equal timestamp case:
+		let mut lww1 = crdt::Lww::raw(100, Enabled);
+		let lww2 = crdt::Lww::raw(100, Unversioned);
+		lww1.merge(&lww2);
+		assert_eq!(
+			*lww1.get(),
+			Enabled,
+			"Same-timestamp merge must preserve Enabled over Unversioned"
+		);
+
+		// Case 3: Same timestamp, Enabled vs Suspended -> keeps Suspended (max)
+		let mut lww1 = crdt::Lww::raw(100, Enabled);
+		let lww2 = crdt::Lww::raw(100, Suspended);
+		lww1.merge(&lww2);
+		assert_eq!(*lww1.get(), Suspended);
 	}
 }
