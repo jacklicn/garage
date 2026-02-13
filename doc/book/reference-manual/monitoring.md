@@ -335,6 +335,10 @@ garage_rpc_duration_count{from="<this node>",rpc_endpoint="garage_block/manager.
 
 ### Metrics of the metadata table manager
 
+#### `garage_table.size` TODO 
+#### `garage_table.merkle_tree_size` TODO
+#### `garage_table.insert_queue_length` TODO
+
 #### `garage_table_gc_todo_queue_length` (gauge)
 
 Table garbage collector TODO queue length
