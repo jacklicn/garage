@@ -130,7 +130,7 @@ fn handle_http_precondition(
 		let mut response = object_headers(
 			version,
 			version_meta,
-			&meta_inner,
+			meta_inner,
 			encryption,
 			ChecksumMode { enabled: false },
 		);
@@ -139,7 +139,7 @@ fn handle_http_precondition(
 			let headers_to_keep: Vec<_> = header_map
 				.drain()
 				.filter(|(k, _v)| {
-					k.as_ref().map_or(false, |k| {
+					k.as_ref().is_some_and(|k| {
 						[
 							header::CONTENT_LOCATION,
 							header::DATE,
