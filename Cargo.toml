@@ -156,7 +156,6 @@ aws-sigv4 = { version = "1.3", default-features = false }
 hyper-rustls = { version = "0.27", default-features = false, features = [
     "http1",
     "http2",
-    "ring",
     "rustls-native-certs",
 ] }
 log = "0.4"
