@@ -14,6 +14,18 @@ and other vendors such as Minio or CEPH.
 Of course Garage does not implement the full span of API endpoints that AWS S3 does;
 the exact list of S3 features implemented by Garage can be found [on our S3 compatibility page](@/documentation/reference-manual/s3-compatibility.md).
 
+### Bucket versioning and object locking
+
+Garage supports S3 bucket versioning, allowing you to preserve, retrieve, and restore every version of every object in a bucket.
+When versioning is enabled, deleting an object creates a delete marker instead of permanently removing data, protecting against accidental deletions.
+
+Garage also implements S3 object locking, which prevents objects from being deleted or overwritten for a defined retention period.
+Both Compliance mode (nobody can delete, including administrators) and Governance mode (can be bypassed with special permissions) are supported,
+as well as legal holds for indefinite preservation.
+Object locking requires bucket versioning to be enabled.
+
+See the [S3 compatibility page](@/documentation/reference-manual/s3-compatibility.md) for the full list of supported versioning and locking endpoints.
+
 ### Geo-distribution
 
 Garage allows you to store copies of your data in multiple geographical locations in order to maximize resilience

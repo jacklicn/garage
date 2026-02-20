@@ -76,6 +76,7 @@ skip_crd = false
 api_bind_addr = "[::]:3900"
 s3_region = "garage"
 root_domain = ".s3.garage"
+unsafe_locking = false
 
 [s3_web]
 bind_addr = "[::]:3902"
@@ -147,7 +148,8 @@ The `[kubernetes_discovery]` section:
 The `[s3_api]` section:
 [`api_bind_addr`](#s3_api_bind_addr),
 [`root_domain`](#s3_root_domain),
-[`s3_region`](#s3_region).
+[`s3_region`](#s3_region),
+[`unsafe_locking`](#unsafe_locking).
 
 The `[s3_web]` section:
 [`add_host_to_metrics`](#web_add_host_to_metrics),
@@ -804,6 +806,28 @@ but might be required by software not supporting path-style requests.
 If `root_domain` is `s3.garage.eu`, a bucket called `my-bucket` can be interacted with
 using the hostname `my-bucket.s3.garage.eu`.
 
+#### `unsafe_locking` {#unsafe_locking}
+
+Enable S3 Object Lock functionality (disabled by default).
+
+Object locking in Garage is inherently prone to race conditions due to its CRDT
+architecture - nodes cannot coordinate whether to accept or reject updates atomically.
+This means that in rare cases with concurrent requests, lock constraints may be violated.
+
+When this option is set to `false` (the default), all object locking API endpoints
+(`GetObjectLockConfiguration`, `PutObjectLockConfiguration`, `GetObjectRetention`,
+`PutObjectRetention`, `GetObjectLegalHold`, `PutObjectLegalHold`) will return
+HTTP 501 Not Implemented. Creating buckets with `x-amz-bucket-object-lock-enabled`
+header will also be rejected.
+
+Set this to `true` only if you understand and accept these limitations. The locking
+checks are performed at the API layer before writes are issued, which provides
+best-effort protection but cannot guarantee atomicity across the distributed cluster.
+
+```toml
+[s3_api]
+unsafe_locking = true
+```
 
 
 ### The `[s3_web]` section

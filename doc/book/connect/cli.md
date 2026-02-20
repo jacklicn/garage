@@ -104,6 +104,48 @@ aws s3 cp /proc/cpuinfo s3://my_files/cpuinfo.txt
 aws s3 cp s3/my_files/cpuinfo.txt /tmp/cpuinfo.txt
 ```
 
+### Versioning and object locking
+
+Garage supports S3 bucket versioning and object locking. Here are some examples using the `aws` CLI:
+
+```bash
+# Enable versioning on a bucket
+aws s3api put-bucket-versioning --bucket my-bucket \
+  --versioning-configuration Status=Enabled
+
+# Check versioning status
+aws s3api get-bucket-versioning --bucket my-bucket
+
+# List object versions
+aws s3api list-object-versions --bucket my-bucket
+
+# Get a specific version of an object
+aws s3api get-object --bucket my-bucket --key my-key \
+  --version-id $VERSION_ID output.txt
+
+# Delete a specific version
+aws s3api delete-object --bucket my-bucket --key my-key \
+  --version-id $VERSION_ID
+
+# Configure a default object lock retention policy on a bucket
+aws s3api put-object-lock-configuration --bucket my-bucket \
+  --object-lock-configuration '{"ObjectLockEnabled":"Enabled","Rule":{"DefaultRetention":{"Mode":"COMPLIANCE","Days":30}}}'
+
+# Set a retention period on a specific object version
+aws s3api put-object-retention --bucket my-bucket --key my-key \
+  --version-id $VERSION_ID \
+  --retention '{"Mode":"GOVERNANCE","RetainUntilDate":"2026-12-31T00:00:00Z"}'
+
+# Place a legal hold on an object
+aws s3api put-object-legal-hold --bucket my-bucket --key my-key \
+  --version-id $VERSION_ID \
+  --legal-hold '{"Status":"ON"}'
+```
+
+Note: Object locking requires bucket versioning to be enabled. See the
+[S3 compatibility page](@/documentation/reference-manual/s3-compatibility.md)
+for the full list of supported endpoints.
+
 ## `rclone`
 
 `rclone` can be configured using the interactive assistant invoked using `rclone config`.
